@@ -1,0 +1,5 @@
+trae_account.json
+notify.state
+*.log
+*.out
+__pycache__/
