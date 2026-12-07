@@ -28,7 +28,7 @@ VISION_OK = {
     "minimax-m3.1-flash",
     "mimo-v2.6-pro",
 }
-OUTER_PORT = int(os.environ.get("OUTER_PORT", "26341"))
+OUTER_PORT = int(os.environ.get("OUTER_PORT") or os.environ.get("PORT") or "26341")
 MOBILE_JS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bs_mobile.js")
 _mobile_js_cache = {"t": 0, "b": b""}
 
