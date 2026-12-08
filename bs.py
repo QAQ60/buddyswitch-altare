@@ -580,9 +580,54 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.QODER_GATEWAY_PORT, p[len("/qoder"):]
         return GATEWAY_PORT, p
 
+    # ---------- 实时倍率（从 pool 服务拉，官方每天会变，不能写死） ----------
+    # pool 服务维护了 Trae/WB 的实时倍率（credit_multiplier / rate_base / rate_discount），
+    # 而 buddy-switch 的 Trae 上游不返回倍率。这里每次请求 /v1/models 时实时取一份，
+    # 短缓存 60s 防止打爆 pool，但保证"每天变的倍率"能跟上。
+    POOL_RATES_URL = os.environ.get("POOL_RATES_URL", "https://pool.baozi6.cc.cd/v1/models")
+    _pool_rates_cache = {"t": 0, "map": None}
+    _pool_rates_lock = _threading.Lock()
+    POOL_RATES_TTL = 180  # 秒
+
+    @classmethod
+    def _pool_rate_map(cls):
+        """返回 {'trae:模型名小写': {...}, 'wb:模型名小写': {...}}，失败返回空 dict（静默降级）。"""
+        import time as _t
+        with cls._pool_rates_lock:
+            if cls._pool_rates_cache["map"] is not None and (_t.time() - cls._pool_rates_cache["t"]) < cls.POOL_RATES_TTL:
+                return cls._pool_rates_cache["map"]
+        out = {}
+        try:
+            req = urllib.request.Request(cls.POOL_RATES_URL)
+            req.add_header("User-Agent", "Mozilla/5.0")
+            with urllib.request.urlopen(req, timeout=8) as r:
+                d = json.loads(r.read().decode("utf-8", "replace"))
+            for m in d.get("data", []) or []:
+                if not isinstance(m, dict):
+                    continue
+                mid = str(m.get("id") or "")
+                base = mid.split("\u00b7")[0]          # 去掉 ·x0.06
+                owner = m.get("owned_by") or ("trae" if base.startswith("trae/") else "workbuddy")
+                name = base.split("/", 1)[1] if "/" in base else base
+                out["%s:%s" % (owner, name.lower())] = {
+                    "mult": m.get("credit_multiplier"),
+                    "base": m.get("rate_base"),
+                    "disc": m.get("rate_discount"),
+                    "free": m.get("free"),
+                }
+        except Exception as ex:
+            log("pool 倍率拉取失败（降级）: %s" % ex)
+        with cls._pool_rates_lock:
+            cls._pool_rates_cache["map"] = out
+            cls._pool_rates_cache["t"] = _t.time()
+        return out
+
     def _decorate_models(self, body):
         """仿 pool 的格式：id 带倍率后缀，name 保持干净可读。"""
-        if self.path.split("?")[0] not in ("/v1/models", "/v1/models/"):
+        p = self.path.split("?")[0]
+        # /trae/v1/models 转发后上游路径是 /v1/models，但 self.path 带 /trae 前缀
+        is_trae = p.startswith("/trae/v1/models")
+        if p not in ("/v1/models", "/v1/models/") and not is_trae:
             return body
         try:
             d = json.loads(body.decode("utf-8"))
@@ -613,14 +658,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "mimo-v2.6-pro": "Xiaomi MiMo-V2.6-Pro",
         }
 
+        # 实时倍率表（从 pool 拉，官方每天变）
+        rate_map = self._pool_rate_map()
+        owner_key = "trae" if is_trae else "workbuddy"
+
         for m in d["data"]:
             if not isinstance(m, dict):
                 continue
             mid = m.get("id") or ""
-            if "·" in mid:          # 已带后缀，跳过
+            if "\u00b7" in mid:          # 已带后缀，跳过
                 continue
+            base_key = mid.split("/", 1)[1] if "/" in mid else mid
+            live = rate_map.get("%s:%s" % (owner_key, base_key.lower()))
             rate = m.get("credits_rate")
             free = m.get("free")
+            # Trae 上游不给倍率，优先用 pool 的实时值
+            if live:
+                if live.get("mult") is not None:
+                    rate = live["mult"]
+                if live.get("free") is not None:
+                    free = live["free"]
+                # 把折扣信息一并暴露给客户端
+                m["credit_multiplier"] = live.get("mult")
+                if live.get("base") is not None:
+                    m["rate_base"] = live["base"]
+                if live.get("disc") is not None:
+                    m["rate_discount"] = live["disc"]
+                m["rate_live"] = True
 
             if free or rate == 0:
                 suffix = "·free"
