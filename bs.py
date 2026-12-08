@@ -622,6 +622,92 @@ class Handler(http.server.BaseHTTPRequestHandler):
             cls._pool_rates_cache["t"] = _t.time()
         return out
 
+    # ---------- Trae 模型可用性探测（过滤上游残缺清单里的坏模型） ----------
+    # 上游 Trae 的 /v1/models 会返回一些实际不可用的模型（400 不存在 / 429 限流），
+    # 它们和能用的同族模型并列，客户端看起来像"重复"，选到就报错。
+    # 这里后台定期实测每个模型，把明确不可用的从列表里滤掉。
+    TRAE_PROBE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "trae_model_probe.json")
+    TRAE_PROBE_TTL = 1800   # 30 分钟探测一次（避免烧积分）
+    TRAE_PROBE_TOKEN = "sk-trae-52ad5f3657b84f5185104e86817e3cd0"
+    _trae_probe = {"t": 0, "bad": set(), "ok": set()}
+    _trae_probe_lock = _threading.Lock()
+    _trae_probe_started = {"v": False}
+
+    @classmethod
+    def _trae_probe_load(cls):
+        try:
+            d = json.load(open(cls.TRAE_PROBE_FILE, encoding="utf-8"))
+            cls._trae_probe["bad"] = set(d.get("bad") or [])
+            cls._trae_probe["ok"] = set(d.get("ok") or [])
+            cls._trae_probe["t"] = float(d.get("t") or 0)
+        except Exception:
+            pass
+
+    @classmethod
+    def _trae_probe_save(cls):
+        try:
+            json.dump({"t": cls._trae_probe["t"],
+                       "bad": sorted(cls._trae_probe["bad"]),
+                       "ok": sorted(cls._trae_probe["ok"])},
+                      open(cls.TRAE_PROBE_FILE, "w", encoding="utf-8"))
+        except Exception:
+            pass
+
+    @classmethod
+    def _trae_probe_once(cls, model_ids):
+        """实测一批模型，只把**明确 4xx 不可用**的记为坏（5xx/429 不算，可能是临时）。"""
+        bad, ok = set(), set()
+        for mid in model_ids:
+            try:
+                payload = json.dumps({
+                    "model": mid,
+                    "messages": [{"role": "user", "content": "."}],
+                    "max_tokens": 1,
+                }).encode()
+                req = urllib.request.Request(
+                    "http://127.0.0.1:%d/v1/chat/completions" % cls.TRAE_GATEWAY_PORT,
+                    data=payload, method="POST")
+                req.add_header("Content-Type", "application/json")
+                req.add_header("Authorization", "Bearer " + cls.TRAE_PROBE_TOKEN)
+                with urllib.request.urlopen(req, timeout=25) as r:
+                    ok.add(mid)
+            except urllib.error.HTTPError as e:
+                if e.code in (400, 404, 422):   # 模型不存在/参数被拒 → 确定不可用
+                    bad.add(mid)
+                else:                            # 429/5xx 视为临时，不判死
+                    ok.add(mid)
+            except Exception:
+                pass                             # 网络问题：不判死
+        with cls._trae_probe_lock:
+            if bad or ok:
+                cls._trae_probe["bad"] = bad
+                cls._trae_probe["ok"] = ok
+                cls._trae_probe["t"] = __import__("time").time()
+                cls._trae_probe_save()
+
+    @classmethod
+    def _trae_probe_loop(cls):
+        import time as _t
+        def _ids():
+            try:
+                req = urllib.request.Request(
+                    "http://127.0.0.1:%d/v1/models" % cls.TRAE_GATEWAY_PORT)
+                req.add_header("Authorization", "Bearer " + cls.TRAE_PROBE_TOKEN)
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    d = json.loads(r.read().decode())
+                return [m.get("id") for m in d.get("data", []) if isinstance(m, dict) and m.get("id")]
+            except Exception:
+                return []
+        while True:
+            try:
+                ids = _ids()
+                if ids:
+                    cls._trae_probe_once(ids)
+                    log("Trae 模型探测完成，坏模型 %d 个" % len(cls._trae_probe["bad"]))
+            except Exception as ex:
+                log("Trae 探测异常: %s" % ex)
+            _t.sleep(cls.TRAE_PROBE_TTL)
+
     def _decorate_models(self, body):
         """仿 pool 的格式：id 带倍率后缀，name 保持干净可读。"""
         p = self.path.split("?")[0]
@@ -731,8 +817,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Exception:
             return body
 
-    @staticmethod
-    def _strip_rate_suffix(model_name):
+    def _filter_trae_models(self, body):
+        """Trae 模型列表：过滤掉探测判定不可用的模型（400/404/422）。"""
+        try:
+            d = json.loads(body.decode("utf-8"))
+        except Exception:
+            return body
+        if not isinstance(d, dict) or not isinstance(d.get("data"), list):
+            return body
+        with self._trae_probe_lock:
+            bad = set(self._trae_probe["bad"])
+            probed = bool(self._trae_probe["t"])
+        if not bad:
+            return body
+        kept = []
+        for m in d["data"]:
+            if not isinstance(m, dict):
+                kept.append(m)
+                continue
+            mid = m.get("model") or (m.get("id") or "").split("\u00b7")[0]
+            if mid in bad:
+                continue      # 明确不可用 → 从清单剔除
+            kept.append(m)
+        d["data"] = kept
+        try:
+            return json.dumps(d, ensure_ascii=False).encode("utf-8")
+        except Exception:
+            return body
         """把 "glm-5.3-flash·x0.08" 还原成 "glm-5.3-flash"。"""
         if not isinstance(model_name, str):
             return model_name
@@ -803,6 +914,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             with urllib.request.urlopen(req, timeout=300) as resp:
                 body = resp.read()
                 body = self._decorate_models(body)
+                # Trae 模型列表：滤掉探测判定不可用的（400/404）
+                if self.path.split("?")[0].startswith("/trae/v1/models"):
+                    body = self._filter_trae_models(body)
                 self.send_response(resp.status)
                 for k, v in resp.headers.items():
                     if k.lower() in ("transfer-encoding", "connection", "content-length"):
@@ -1173,6 +1287,10 @@ def _credits_warm_loop():
             time.sleep(1)
 
 threading.Thread(target=_credits_warm_loop, daemon=True).start()
+
+# ★ Trae 模型可用性探测：启动时加载旧结果，后台定期实测过滤坏模型
+Handler._trae_probe_load()
+threading.Thread(target=Handler._trae_probe_loop, daemon=True).start()
 
 log("登录页监听 0.0.0.0:%d -> 127.0.0.1:%d" % (OUTER_PORT, INNER_PORT))
 TServer(("0.0.0.0", OUTER_PORT), Handler).serve_forever()
