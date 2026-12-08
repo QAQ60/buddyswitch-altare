@@ -40,7 +40,7 @@ _mobile_js_cache = {"t": 0, "b": b""}
 #   缓存落盘，进程重启后仍秒开。
 import threading as _threading
 CREDITS_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "credits_cache.json")
-CREDITS_TTL = 300  # 秒：5 分钟内直接返回缓存
+CREDITS_TTL = 120  # 秒：2 分钟内直接返回缓存（签到成功会主动清空，不依赖此值）
 _credits_lock = _threading.Lock()
 # key 字符串 -> {"body": bytes, "ct": str, "t": float, "method": str, "path": str, "data": bytes|None}
 _credits_cache = {}
@@ -934,6 +934,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._proxy("HEAD")
 
     # ---------- 反向代理 ----------
+    # 签到会立刻改变积分，但积分缓存（CREDITS_TTL）会让页面继续显示旧值，
+    # 用户手动签到后要等缓存过期（最多 5 分钟）才更新。这些写操作成功后清掉全部积分缓存。
+    CREDITS_BUSTING_PATHS = (
+        "/api/checkin", "/api/checkin/all", "/api/checkin/status/query",
+        "/api/trae/checkin", "/api/qoder/checkin/claim",
+    )
+
     def _proxy(self, method):
         p = self.path.split("?")[0]
         n = int(self.headers.get("Content-Length") or 0)
@@ -967,6 +974,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             with urllib.request.urlopen(req, timeout=120) as resp:
                 body = resp.read()
                 ct = resp.headers.get("Content-Type", "")
+                # ★ 签到成功 → 立刻清空积分缓存，让页面下次刷新拿到真积分
+                if p in self.CREDITS_BUSTING_PATHS and 200 <= resp.status < 300:
+                    with _credits_lock:
+                        _credits_cache.clear()
+                    _credits_save_disk()
+                    log("签到成功，已清空积分缓存")
                 # ★ 把真实拉取的积分结果写进缓存（供后续刷新秒开）
                 if credits_key:
                     with _credits_lock:
