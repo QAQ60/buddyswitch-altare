@@ -672,9 +672,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 with urllib.request.urlopen(req, timeout=25) as r:
                     ok.add(mid)
             except urllib.error.HTTPError as e:
-                if e.code in (400, 404, 422):   # 模型不存在/参数被拒 → 确定不可用
+                detail = ""
+                try:
+                    detail = e.read().decode("utf-8", "replace")[:400]
+                except Exception:
+                    pass
+                # 400/404/422 → 确定不可用；另外上游把"模型不存在"包成 429/流内错误，
+                # 响应体里出现这些标记时同样判死（实测 deepseek-v4-flash 返回 4023 model is unknown）。
+                if e.code in (400, 404, 422) or "model is unknown" in detail or "4023" in detail:
                     bad.add(mid)
-                else:                            # 429/5xx 视为临时，不判死
+                else:                            # 其它 429/5xx 视为临时，不判死
                     ok.add(mid)
             except Exception:
                 pass                             # 网络问题：不判死
@@ -724,6 +731,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         # 可读名称表（Minis 标题栏用这个）
         PRETTY = {
+            # ---- Trae ----
+            "Doubao-Seed-Evolving": "Seed-Evolving",
+            "Doubao-Seed-2.1-Pro": "Seed-2.1-Pro",
+            "Doubao-Seed-2.1-Turbo": "Seed-2.1-Turbo",
+            "DeepSeek-V4-Flash-Official": "DeepSeek-V4-Flash (Official)",
+            "DeepSeek-V4-Pro-Official": "DeepSeek-V4-Pro (Official)",
+            "kimi-k2.6": "Kimi-K2.6",
+            "kimi-k2.7-code": "Kimi-K2.7-Code",
+            "minimax-m3": "MiniMax-M3",
+            "qwen3.8-max": "Qwen3.8-Max",
+            "qwen-3.7-plus": "Qwen3.7-Plus",
+            "step-5-preview": "Step-5-Preview",
+            "glm-5-turbo": "GLM-5-Turbo",
+            "glm-5": "GLM-5",
+            # ---- WorkBuddy ----
             "auto": "Auto",
             "hy4std": "Hy4",
             "hy4flash-free": "Hy4 flash",
