@@ -1007,8 +1007,13 @@ try:
     os.chmod(BIN, 0o755)
 except OSError:
     pass  # Docker 里二进制可能只读或已在 PATH
-_env_hosts = os.environ.get("BS_ALLOWED_HOSTS",
-    "127.0.0.1,localhost,127.0.0.1:%d,bs.baozi6.cc.cd,bs.baozi6.cc.cd:443" % INNER_PORT)
+# ★ 白名单：无论环境变量填什么，都强制追加本机 + Altare/Cloudflare 域名，
+#   避免网页环境变量填错/被截断导致 api_guard 拒绝（host_not_allowed）。
+_raw_hosts = os.environ.get("BS_ALLOWED_HOSTS", "")
+_base_hosts = "127.0.0.1,localhost,127.0.0.1:%d" % INNER_PORT
+_always = "*.go.altare.global,*.altare.global,bs.baozi6.cc.cd,bs.baozi6.cc.cd:443"
+_parts = [p for p in (_base_hosts + "," + _raw_hosts + "," + _always).split(",") if p.strip()]
+_env_hosts = ",".join(dict.fromkeys(p.strip() for p in _parts))  # 去重保序
 env = dict(os.environ)
 env.update({
     "BUDDY_SWITCH_HOME": DATA,
