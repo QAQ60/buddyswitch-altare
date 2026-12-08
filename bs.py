@@ -554,10 +554,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
         e = ('<div class="err">%s</div>' % html.escape(err)) if err else ""
         self._send(200, LOGIN_HTML.replace("__ERROR__", e))
 
-    # ---------- 网关转发（/v1/* → 127.0.0.1:57891，用 API Key 鉴权，不查 cookie） ----------
+    # ---------- 网关转发（公网 → 容器内各平台独立网关） ----------
+    # /v1/*        → 127.0.0.1:57891 (WorkBuddy 网关)
+    # /trae/v1/*   → 127.0.0.1:57894 (Trae 网关，剥掉 /trae 前缀)
+    # /qoder/v1/*  → 127.0.0.1:57895 (Qoder 网关，剥掉 /qoder 前缀)
+    # 都用 API Key 鉴权，不查 cookie。上游软件默认只绑回环，云端需这里暴露公网。
+    TRAE_GATEWAY_PORT = int(os.environ.get("TRAE_GATEWAY_PORT", "57894"))
+    QODER_GATEWAY_PORT = int(os.environ.get("QODER_GATEWAY_PORT", "57895"))
+
     def _is_gateway_path(self):
         p = self.path.split("?")[0]
-        return p == "/v1" or p.startswith("/v1/")
+        if p == "/v1" or p.startswith("/v1/"):
+            return True
+        for pref in ("/trae/v1", "/qoder/v1"):
+            if p == pref or p.startswith(pref + "/"):
+                return True
+        return False
+
+    def _gateway_target(self):
+        """返回 (目标端口, 转发后路径)。平台前缀剥掉，/trae/v1/... → /v1/..."""
+        p = self.path
+        if p == "/trae/v1" or p.startswith("/trae/v1/"):
+            return self.TRAE_GATEWAY_PORT, p[len("/trae"):]
+        if p == "/qoder/v1" or p.startswith("/qoder/v1/"):
+            return self.QODER_GATEWAY_PORT, p[len("/qoder"):]
+        return GATEWAY_PORT, p
 
     def _decorate_models(self, body):
         """仿 pool 的格式：id 带倍率后缀，name 保持干净可读。"""
@@ -704,13 +725,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except Exception:
                 pass
 
-        url = "http://127.0.0.1:%d%s" % (GATEWAY_PORT, self.path)
+        target_port, target_path = self._gateway_target()
+        url = "http://127.0.0.1:%d%s" % (target_port, target_path)
         req = urllib.request.Request(url, data=data, method=method)
         for k, v in self.headers.items():
             if k.lower() in ("host", "cookie", "content-length", "connection"):
                 continue
             req.add_header(k, v)
-        req.add_header("Host", "127.0.0.1:%d" % GATEWAY_PORT)
+        req.add_header("Host", "127.0.0.1:%d" % target_port)
         req.add_header("X-Forwarded-For", self.client_address[0])
         req.add_header("X-Forwarded-Proto", "https")
         try:
