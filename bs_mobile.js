@@ -595,13 +595,22 @@
     }
   }
   rewrite();
-  // hook 复制 API：软件里的「复制」按钮多走 navigator.clipboard.writeText
+  // hook 复制 API：软件里的「复制」按钮走 navigator.clipboard.writeText。
+  // ★ Safari 里 clipboard.writeText 是 getter 属性，直接赋值会静默失败，
+  //   必须用 Object.defineProperty 覆盖才能生效（实测直接赋值无效，复制出来仍是 127.0.0.1）。
   if (!window.__bsClipboardPatched && navigator.clipboard && navigator.clipboard.writeText) {
     window.__bsClipboardPatched = true;
     var _origWrite = navigator.clipboard.writeText.bind(navigator.clipboard);
-    navigator.clipboard.writeText = function (txt) {
+    var _patched = function (txt) {
       return _origWrite(gwRewriteStr(String(txt)));
     };
+    try {
+      Object.defineProperty(navigator.clipboard, 'writeText', {
+        configurable: true, writable: true, value: _patched
+      });
+    } catch (e) {
+      try { navigator.clipboard.writeText = _patched; } catch (e2) {}
+    }
   }
   var t1 = null;
   if (document.body) new MutationObserver(function () { clearTimeout(t1); t1 = setTimeout(rewrite, 250); }).observe(document.body, { childList: true, subtree: true, characterData: true });
