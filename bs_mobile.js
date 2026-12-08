@@ -555,29 +555,54 @@
   if (document.body) new MutationObserver(function () { clearTimeout(t2); t2 = setTimeout(labelTables, 250); }).observe(document.body, { childList: true, subtree: true });
 
   /* ---------- 网关地址改成公网 ---------- */
-  var GW_LOCAL = /http:\/\/127\.0\.0\.1:57891/g;
-  var GW_PUBLIC = 'https://bs.baozi6.cc.cd';
+  /* 网关接入地址改写：软件按 bind_addr 显示 127.0.0.1 本机地址，
+     但云端部署后这些地址指向用户手机自己，不可用。改成公网反代地址。
+     · WB   127.0.0.1:57891/v1        → https://bs.baozi6.cc.cd/v1
+     · Trae 127.0.0.1:57894/v1        → https://bs.baozi6.cc.cd/trae/v1
+     · Qoder 127.0.0.1:57895/v1       → https://bs.baozi6.cc.cd/qoder/v1  */
+  var GW_RULES = [
+    [/http:\/\/127\.0\.0\.1:57894\/v1/g, 'https://bs.baozi6.cc.cd/trae/v1'],
+    [/http:\/\/127\.0\.0\.1:57895\/v1/g, 'https://bs.baozi6.cc.cd/qoder/v1'],
+    [/http:\/\/127\.0\.0\.1:57891\/v1/g, 'https://bs.baozi6.cc.cd/v1'],
+    [/http:\/\/127\.0\.0\.1:57894/g, 'https://bs.baozi6.cc.cd/trae'],
+    [/http:\/\/127\.0\.0\.1:57895/g, 'https://bs.baozi6.cc.cd/qoder'],
+    [/http:\/\/127\.0\.0\.1:57891/g, 'https://bs.baozi6.cc.cd']
+  ];
+  function gwRewriteStr(s) {
+    if (!s || s.indexOf('127.0.0.1:5789') < 0) return s;
+    for (var i = 0; i < GW_RULES.length; i++) s = s.replace(GW_RULES[i][0], GW_RULES[i][1]);
+    return s;
+  }
   function rewrite() {
     if (!document.body) return;
     var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);
     var n;
     while ((n = w.nextNode())) {
-      if (n.nodeValue && n.nodeValue.indexOf('127.0.0.1:57891') >= 0) n.nodeValue = n.nodeValue.replace(GW_LOCAL, GW_PUBLIC);
+      if (n.nodeValue && n.nodeValue.indexOf('127.0.0.1:5789') >= 0) n.nodeValue = gwRewriteStr(n.nodeValue);
     }
     document.querySelectorAll('code,pre,kbd').forEach(function (e) {
-      if (e.textContent.indexOf('127.0.0.1:57891') >= 0) e.textContent = e.textContent.replace(GW_LOCAL, GW_PUBLIC);
+      if (e.textContent.indexOf('127.0.0.1:5789') >= 0) e.textContent = gwRewriteStr(e.textContent);
     });
     if (!window.__bsCopyPatched) {
       window.__bsCopyPatched = true;
       document.addEventListener('copy', function (ev) {
         try {
           var txt = (window.getSelection() || '').toString();
-          if (txt.indexOf('127.0.0.1:57891') >= 0) { ev.clipboardData.setData('text/plain', txt.replace(GW_LOCAL, GW_PUBLIC)); ev.preventDefault(); }
+          var fixed = gwRewriteStr(txt);
+          if (fixed !== txt) { ev.clipboardData.setData('text/plain', fixed); ev.preventDefault(); }
         } catch (e) {}
       }, true);
     }
   }
   rewrite();
+  // hook 复制 API：软件里的「复制」按钮多走 navigator.clipboard.writeText
+  if (!window.__bsClipboardPatched && navigator.clipboard && navigator.clipboard.writeText) {
+    window.__bsClipboardPatched = true;
+    var _origWrite = navigator.clipboard.writeText.bind(navigator.clipboard);
+    navigator.clipboard.writeText = function (txt) {
+      return _origWrite(gwRewriteStr(String(txt)));
+    };
+  }
   var t1 = null;
   if (document.body) new MutationObserver(function () { clearTimeout(t1); t1 = setTimeout(rewrite, 250); }).observe(document.body, { childList: true, subtree: true, characterData: true });
 
